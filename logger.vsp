@@ -1,5 +1,5 @@
 --!ScriptAPI: 1.14
---!ScriptVersion: 2.18
+--!ScriptVersion: 3.0
 -- Script name: logger.vsp
 -- Author: Vlad Isac, R. Arjocu
 -- Date: 03/2026
@@ -47,6 +47,46 @@ LOG_URL         = "http://rza.ro:55514"
 COMP_NAME = EMPTY_STR
 --- POS name.
 POS_NAME  = EMPTY_STR
+--- Syslog HOSTNAME `<COMP_NAME><POS_NAME>`, sanitized for RFC 5424.
+SYSLOG_HOSTNAME = "-"
+
+--- Syslog (RFC 5424) header constants.
+local Syslog = {
+  NILVALUE         = "-", --- Value of a header field that is unknown.
+  HOSTNAME_MAX_LEN = 255, --- Maximum length of the HOSTNAME field.
+  APPNAME_MAX_LEN  = 48,  --- Maximum length of the APP-NAME field.
+  MAX_FRAC_DIGITS  = 6,   --- Maximum count of fractional second digits in the TIMESTAMP field.
+  MIN_PRIORITY     = 0,   --- Minimum PRI value.
+  MAX_PRIORITY     = 191, --- Maximum PRI value.
+}
+
+--- Maps the Windows-1250 (POS code page in CZ/SK/PL/HU/RO) letter bytes to their ASCII base
+--- letter, for the syslog header fields, which allow only printable US-ASCII.
+local CP1250_TO_ASCII = {
+  [0x8A] = "S", [0x8C] = "S", [0x8D] = "T", [0x8E] = "Z", [0x8F] = "Z",
+  [0x9A] = "s", [0x9C] = "s", [0x9D] = "t", [0x9E] = "z", [0x9F] = "z",
+  [0xA3] = "L", [0xA5] = "A", [0xAA] = "S", [0xAF] = "Z",
+  [0xB3] = "l", [0xB9] = "a", [0xBA] = "s", [0xBC] = "L", [0xBE] = "l", [0xBF] = "z",
+  [0xC0] = "R", [0xC1] = "A", [0xC2] = "A", [0xC3] = "A", [0xC4] = "A", [0xC5] = "L",
+  [0xC6] = "C", [0xC7] = "C", [0xC8] = "C", [0xC9] = "E", [0xCA] = "E", [0xCB] = "E",
+  [0xCC] = "E", [0xCD] = "I", [0xCE] = "I", [0xCF] = "D", [0xD0] = "D", [0xD1] = "N",
+  [0xD2] = "N", [0xD3] = "O", [0xD4] = "O", [0xD5] = "O", [0xD6] = "O", [0xD8] = "R",
+  [0xD9] = "U", [0xDA] = "U", [0xDB] = "U", [0xDC] = "U", [0xDD] = "Y", [0xDE] = "T",
+  [0xDF] = "s",
+  [0xE0] = "r", [0xE1] = "a", [0xE2] = "a", [0xE3] = "a", [0xE4] = "a", [0xE5] = "l",
+  [0xE6] = "c", [0xE7] = "c", [0xE8] = "c", [0xE9] = "e", [0xEA] = "e", [0xEB] = "e",
+  [0xEC] = "e", [0xED] = "i", [0xEE] = "i", [0xEF] = "d", [0xF0] = "d", [0xF1] = "n",
+  [0xF2] = "n", [0xF3] = "o", [0xF4] = "o", [0xF5] = "o", [0xF6] = "o", [0xF8] = "r",
+  [0xF9] = "u", [0xFA] = "u", [0xFB] = "u", [0xFC] = "u", [0xFD] = "y", [0xFE] = "t",
+}
+--- Flag indicating if the POS code page is Windows-1250 (or unknown); when not, the letters
+--- with diacritics in the syslog header fields are replaced by "_" instead of their ASCII
+--- base letter.
+local IsCodePageCp1250 = true
+--- Pattern of a date from `dateISO()`, which is a valid syslog TIMESTAMP as it is.
+local SYSLOG_DATE_ISO_PATTERN = "^%d%d%d%d%-%d%d%-%d%dT%d%d:%d%d:%d%d%.%d%d%d%d[+%-]%d%d:%d%d$"
+--- Cache of the sanitized syslog APP-NAMEs: `[scriptName][rawScriptVersion] = appName`.
+local SyslogAppNameCache = {}
 
 --- Switch to enable asserting logger code. SHOULD be used only for development!
 ENABLE_LOGGER_ASSERTS   = false
@@ -246,18 +286,13 @@ end
 ---@return boolean #`true` if the given string satisfies the check, otherwise `false`
 local function isWordChar(str)  return str ~= nil and str:match("%w") ~= nil  end
 
---- Formats the given or current date according to the ISO 8601 long format
---- `yyyy-mm-ddThh:mm:ss.ffff[+-]hh:mm`.<br/>
---- Example of returned date: `2016-11-09T04:25:28.0000+02:00`.
----@param date table? #A `vpos.datetime.DateTime` object to be formatted; defaults to the current date if `nil`
----@param millis integer? #Milliseconds denoting the fractional second; defaults to 0 if `nil`
----@return string #The formatted given or current date
-local function dateISO(date, millis)
-  date    = date   or vpos.datetime.DateTime()
-  millis  = millis or 0
-  local day, month, year      = date:getDate()
-  local hour, minute, second  = date:getTime()
-
+--- Determines the timezone offset of the POS for the given local date, from the SAC
+--- timezone hour offset plus the European DST (daylight saving time) hour offset.
+---@param day integer #The day of month
+---@param month integer #The month
+---@param year integer #The year
+---@return string #The timezone offset in format `[+-]hh:mm`
+local function getTimezoneOffset(day, month, year)
   -- determine the hour offset corresponding to DST (daylight saving time) Europe:
   local dstOffset = 0
   -- January, February, November and December are out
@@ -275,8 +310,128 @@ local function dateISO(date, millis)
   local tzHourOffset  = TIMEZONE_HOUR_OFFSET + dstOffset
   local tzSign        = (tzHourOffset >= 0 and "+") or "-"
 
-  return fmt("%s-%02d-%02dT%02d:%02d:%02d.%03d0%s%02d:00",
-    tostring(year), month, day, hour, minute, second, millis, tzSign, tzHourOffset)
+  return fmt("%s%02d:00", tzSign, math.abs(tzHourOffset))
+end
+
+--- Formats the given or current date according to the ISO 8601 long format
+--- `yyyy-mm-ddThh:mm:ss.ffff[+-]hh:mm`.<br/>
+--- Example of returned date: `2016-11-09T04:25:28.0000+02:00`.
+---@param date table? #A `vpos.datetime.DateTime` object to be formatted; defaults to the current date if `nil`
+---@param millis integer? #Milliseconds denoting the fractional second; defaults to 0 if `nil`
+---@return string #The formatted given or current date
+local function dateISO(date, millis)
+  date    = date   or vpos.datetime.DateTime()
+  millis  = millis or 0
+  local day, month, year      = date:getDate()
+  local hour, minute, second  = date:getTime()
+
+  return fmt("%s-%02d-%02dT%02d:%02d:%02d.%03d0%s",
+    tostring(year), month, day, hour, minute, second, millis, getTimezoneOffset(day, month, year))
+end
+
+--- Sanitizes a syslog (RFC 5424) header token, like HOSTNAME or APP-NAME, which allows only
+--- printable US-ASCII (0x21-0x7E):
+--- * drops control bytes, space and DEL (0x00-0x20, 0x7F), e.g. a leading STX (0x02);
+--- * maps the Windows-1250 letters with diacritics to their ASCII base letter (c-caron -> c, R-caron -> R);
+--- * replaces any other byte with "_";
+--- * truncates to `maxLen` bytes, and returns the NILVALUE "-" for an empty result.
+---@param s any #The token; `nil` and non-strings are converted with `tostring()`
+---@param maxLen integer #The maximum token length
+---@return string #The sanitized token, never empty
+function sanitize_syslog_token(s, maxLen)
+  if s == nil then return Syslog.NILVALUE end
+  s = tostring(s):gsub("[%z\1-\32\127]", "")
+  s = s:gsub("[\128-\255]", function(c)
+    return (IsCodePageCp1250 and CP1250_TO_ASCII[c:byte()]) or "_"
+  end)
+  s = s:sub(1, maxLen)
+  if s == EMPTY_STR then return Syslog.NILVALUE end
+  return s
+end
+
+--- Formats the given date as a syslog (RFC 5424) TIMESTAMP `yyyy-mm-ddThh:mm:ss.f+[+-]hh:mm`,
+--- with 1 to 6 fractional second digits (4 if missing) and a time zone (the POS timezone
+--- offset for that date if missing, as the date is then the POS local time).<br/>
+--- Accepts the dates from `dateISO()` unchanged, and also older/foreign formats like
+--- `yyyy-mm-ddThh:mm:ss` (e.g. from qerko.vsp) and `yyyy-mm-ddThh:mm:ss.f+[+-]hh`.
+---@param isoDate any #The date
+---@return string #The TIMESTAMP on success, otherwise the NILVALUE "-"
+local function formatSyslogTimestamp(isoDate)
+  if type(isoDate) ~= "string" then return Syslog.NILVALUE end
+  -- fast path: the date from dateISO() (nearly every message) is already valid
+  if #isoDate == 30 and isoDate:find(SYSLOG_DATE_ISO_PATTERN) then return isoDate end
+
+  local y, mo, d, hms, rest = isoDate:match(
+    "^%s*(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d:%d%d:%d%d)(.-)%s*$")
+  if not y then return Syslog.NILVALUE end
+
+  local frac, tz = rest:match("^%.(%d+)(.*)$")
+  if not frac then frac, tz = "0000", rest end
+  frac = frac:sub(1, Syslog.MAX_FRAC_DIGITS)
+
+  if tz == EMPTY_STR then
+    local ok, offset = pcall(getTimezoneOffset, tonumber(d), tonumber(mo), tonumber(y))
+    if not ok then return Syslog.NILVALUE end
+    tz = offset
+  elseif tz:match("^[+%-]%d%d$") then
+    tz = tz .. ":00"
+  elseif tz ~= "Z" and not tz:match("^[+%-]%d%d:%d%d$") then
+    return Syslog.NILVALUE
+  end
+
+  return fmt("%s-%s-%sT%s.%s%s", y, mo, d, hms, frac, tz)
+end
+
+--- Builds a syslog (RFC 5424) line `<PRI>1 TIMESTAMP HOSTNAME APP-NAME - - - MSG\n`, which
+--- is the only place where the logger builds such a line, so it's always valid:
+--- * PRI defaults to user info (14) if not in range [0, 191];
+--- * TIMESTAMP is normalized by `formatSyslogTimestamp()`;
+--- * HOSTNAME is `SYSLOG_HOSTNAME`, sanitized once at initialization;
+--- * APP-NAME `<scriptName>_v:<scriptVersion>` is sanitized, after trimming the version;
+--- * MSG has the trailing CR/LF removed and the inner line breaks replaced by a space, so
+---   that the line is exactly one frame for receivers splitting the TCP stream on LF.
+---@param priority any #The syslog priority
+---@param isoDate any #The date-time of the message
+---@param scriptName any #The name of the script which logged the message
+---@param scriptVersion any #The version of the script which logged the message
+---@param msg any #The message
+---@return string #The syslog line, ending in exactly one LF
+local function formatSyslogLine(priority, isoDate, scriptName, scriptVersion, msg)
+  local pri = math.tointeger(tonumber(priority))
+  if not pri or pri < Syslog.MIN_PRIORITY or pri > Syslog.MAX_PRIORITY then
+    pri = Priority.USER_INFO
+  end
+
+  -- APP-NAME is cached per script name and raw version, as they rarely change
+  scriptName    = tostring(scriptName or EMPTY_STR)
+  scriptVersion = tostring(scriptVersion or EMPTY_STR)
+  local appNamesByVersion = SyslogAppNameCache[scriptName]
+  if not appNamesByVersion then
+    appNamesByVersion = {}
+    SyslogAppNameCache[scriptName] = appNamesByVersion
+  end
+  local appName = appNamesByVersion[scriptVersion]
+  if not appName then
+    local version = scriptVersion:match("^%s*(.-)%s*$")
+    if version == EMPTY_STR then version = "0" end
+    appName = sanitize_syslog_token(fmt("%s_v:%s", scriptName, version), Syslog.APPNAME_MAX_LEN)
+    appNamesByVersion[scriptVersion] = appName
+  end
+
+  -- plain find/byte checks: a pattern gsub would scan every byte of every message
+  msg = tostring(msg or EMPTY_STR)
+  local msgEnd = #msg
+  local lastByte = msg:byte(msgEnd)
+  while lastByte == 10 or lastByte == 13 do -- trailing LF/CR
+    msgEnd = msgEnd - 1
+    lastByte = msg:byte(msgEnd)
+  end
+  if msgEnd < #msg then msg = msg:sub(1, msgEnd) end
+  if msg:find("\n", 1, true) then msg = msg:gsub("\r?\n", " ") end
+
+  -- concatenation, as it's about 2x faster than fmt() here (pri is an integer)
+  return "<" .. pri .. ">1 " .. formatSyslogTimestamp(isoDate) .. " " .. SYSLOG_HOSTNAME .. " " ..
+         appName .. " - - - " .. msg .. "\n"
 end
 
 --- Decomposes the given date in ISO 8601 long format `yyyy-mm-ddThh:mm:ss.(f+)[+-]hh:mm`
@@ -1016,13 +1171,11 @@ local function formatMessage(message, fallback)
 
   if message.logType == LogType.ONLINE and not fallback then
     local scriptVersion = vpos.tables.Table(806):getData(message.scriptName, 15)
-    scriptVersion = tostring((scriptVersion ~= nil and scriptVersion ~= "" and scriptVersion) or 0)
-    local scriptData = fmt("%s_v:%s", message.scriptName, scriptVersion)
     local trace = (message.messageLevel == logLevel.Trace and "[trace] ") or ""
 
-    outStr = "<" .. message.priority .. ">1 " .. message.datetime .. " " .. COMP_NAME .. POS_NAME ..
-             " " .. scriptData .. " - - - " .. trace ..
-             math.abs(message.qLast) .. ":" .. math.abs(message.qFirst) .. " " .. message.message .. "\n"
+    outStr = formatSyslogLine(message.priority, message.datetime, message.scriptName, scriptVersion,
+               trace .. math.abs(message.qLast) .. ":" .. math.abs(message.qFirst) .. " " ..
+               tostring(message.message))
   elseif message.scriptName == LOGGER_SCRIPT_NAME then
     outStr = LOGGER_SCRIPT_NAME .. " " .. message.datetime .. " " .. message.message .. "\n"
   else
@@ -1113,8 +1266,13 @@ local function sendMessage(message)
     local ok, outStr = pcall(formatMessage, message)
     assert(ok, outStr)
     if not ok then
-      outStr = "<11>1 " .. dateISO() .. " " .. COMP_NAME .. POS_NAME ..
-               " " .. LOGGER_SCRIPT_NAME .. " - - - ________PCALL error:" .. tostring(outStr) .. "\n"
+      local okLine, line = pcall(function()
+        return formatSyslogLine(Priority.USER_ERROR, dateISO(), LOGGER_SCRIPT_NAME,
+                                vpos.tables.Table(806):getData(LOGGER_SCRIPT_NAME, 15),
+                                "________PCALL error:" .. tostring(outStr))
+      end)
+      outStr = (okLine and line) or
+               ("<11>1 - " .. SYSLOG_HOSTNAME .. " logger.vsp - - - ________PCALL error\n")
     end
 
     renewLogSocket(message.url)
@@ -1793,6 +1951,13 @@ local function initSettings()
   COMP_NAME = COMP_NAME:gsub("sc", ""):gsub(" ", "")
   COMP_NAME = COMP_NAME:sub(1, 4) .. "_"
   POS_NAME  = tostring(vpos.getSystemInfo(vpos.SystemInfo.ECRId)):gsub(" ", "")
+
+  -- the company name comes in the POS code page and may contain control bytes (e.g. a leading
+  -- STX 0x02), so map/drop the bytes that RFC 5424 doesn't allow in the HOSTNAME
+  local okCp, codePage = pcall(vpos.getSystemInfo, vpos.SystemInfo.CodePage)
+  IsCodePageCp1250 = not okCp or codePage == nil or tostring(codePage):find("1250", 1, true) ~= nil
+  SyslogAppNameCache = {} -- the cached APP-NAMEs depend on the code page
+  SYSLOG_HOSTNAME = sanitize_syslog_token(COMP_NAME .. POS_NAME, Syslog.HOSTNAME_MAX_LEN)
 
   LOGGER_SCRIPT_NAME      = vpos.script.currentScript():getName() or "logger.vsp"
   local scriptBaseName    = get_base_file_name_from_name(LOGGER_SCRIPT_NAME)
